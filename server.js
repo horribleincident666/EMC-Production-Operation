@@ -3,7 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
-const root = __dirname;
+const root = path.resolve(__dirname);
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || "0.0.0.0";
 const dataDir = process.env.DATA_DIR || path.join(root, "data");
@@ -314,26 +314,59 @@ const server = http.createServer(async (req, res) => {
 });
 
 function serveStatic(url, res) {
-  let urlPath = decodeURIComponent(url.pathname);
-  if (urlPath === "/" || urlPath === "") urlPath = "/index.html";
-  if (urlPath === "/racktrack" || urlPath === "/racktrack/") urlPath = "/racktrack/index.html";
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent(url.pathname);
+  } catch (_) {
+    urlPath = url.pathname;
+  }
+
+  // Normalise trailing-slash root and SPA routes that have no file extension
+  if (urlPath === "/" || urlPath === "") {
+    urlPath = "/index.html";
+  } else if (urlPath === "/racktrack" || urlPath === "/racktrack/") {
+    // /racktrack is a client-side route — serve the main SPA shell
+    urlPath = "/index.html";
+  }
+
+  // Strip any path-traversal sequences and resolve against the project root
   const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, "");
   const filePath = path.join(root, safePath);
 
-  if (!filePath.startsWith(root)) {
+  // Ensure the resolved path stays inside the project root
+  const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
+  if (filePath !== root && !filePath.startsWith(rootWithSep)) {
+    console.warn(`[static] Forbidden path attempt: ${filePath}`);
     send(res, 403, "Forbidden");
     return;
   }
 
   fs.readFile(filePath, (err, data) => {
     if (err) {
-      fs.readFile(path.join(root, "index.html"), (fallbackErr, fallback) => {
-        if (fallbackErr) send(res, 404, "Not found");
-        else send(res, 200, fallback, types[".html"]);
+      // For missing assets that look like real files (have an extension), return 404
+      // For extensionless paths (SPA client-side routes), fall back to index.html
+      const ext = path.extname(filePath);
+      if (ext && ext !== ".html") {
+        console.warn(`[static] 404 asset not found: ${filePath} (${err.code})`);
+        send(res, 404, "Not found");
+        return;
+      }
+      // SPA fallback — serve index.html for client-side routing
+      const indexPath = path.join(root, "index.html");
+      fs.readFile(indexPath, (fallbackErr, fallback) => {
+        if (fallbackErr) {
+          console.error(`[static] CRITICAL — index.html not found at ${indexPath}: ${fallbackErr.message}`);
+          send(res, 404, "Not found");
+        } else {
+          console.log(`[static] SPA fallback → index.html for ${urlPath}`);
+          send(res, 200, fallback, types[".html"]);
+        }
       });
       return;
     }
-    send(res, 200, data, types[path.extname(filePath).toLowerCase()] || "application/octet-stream");
+    const mime = types[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+    console.log(`[static] ${filePath} → ${mime}`);
+    send(res, 200, data, mime);
   });
 }
 
@@ -448,4 +481,14 @@ function displayBatch(pallet) {
 
 server.listen(port, host, () => {
   console.log(`EMC Production Management running on ${host}:${port}`);
+  console.log(`[boot] Project root : ${root}`);
+  console.log(`[boot] Data dir     : ${dataDir}`);
+  // Confirm critical static files are readable at startup
+  for (const asset of ["index.html", "styles.css", "app.js"]) {
+    const assetPath = path.join(root, asset);
+    fs.access(assetPath, fs.constants.R_OK, err => {
+      if (err) console.error(`[boot] MISSING static asset: ${assetPath}`);
+      else console.log(`[boot] OK ${assetPath}`);
+    });
+  }
 });
